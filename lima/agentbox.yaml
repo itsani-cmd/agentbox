@@ -14,7 +14,7 @@ disk: 30GiB
 mountType: virtiofs
 # Only the repo is shared with the VM, not your whole home folder.
 mounts:
-  - location: "/Users/anirudh/.kiro/crew/workspace/agentbox"
+  - location: "/Users/anirudh/cmu/projects/agentbox"
     writable: true
 provision:
   - mode: system

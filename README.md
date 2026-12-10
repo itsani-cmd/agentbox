@@ -19,7 +19,7 @@ Run AI-generated code in isolated sandboxes. Each run gets a fresh box, runs the
 brew install lima
 limactl start --name=agentbox lima/agentbox.yaml
 limactl shell agentbox
-cd /Users/anirudh/.kiro/crew/workspace/agentbox && cargo test
+cd /Users/anirudh/cmu/projects/agentbox && cargo test
 ```
 
 Threat model, results and design decisions: coming as each step lands.
