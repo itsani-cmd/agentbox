@@ -1,0 +1,36 @@
+# Lima VM for AgentBox development.
+# Start:  limactl start --name=agentbox lima/agentbox.yaml
+# Stop:   limactl stop agentbox
+# Remove: limactl delete agentbox
+vmType: vz
+os: Linux
+arch: aarch64
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+cpus: 4
+memory: 6GiB
+disk: 30GiB
+mountType: virtiofs
+# Only the repo is shared with the VM, not your whole home folder.
+mounts:
+  - location: "/Users/anirudh/.kiro/crew/workspace/agentbox"
+    writable: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y build-essential pkg-config git curl strace \
+        busybox-static util-linux libseccomp-dev \
+        python3 python3-venv python3-pip
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux
+      if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal -c clippy,rustfmt
+      fi

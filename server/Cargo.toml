@@ -1,0 +1,9 @@
+[package]
+name = "agentbox-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "HTTP API, warm pool and metrics for AgentBox"
+
+[dependencies]
+agentbox-runtime = { path = "../runtime" }
