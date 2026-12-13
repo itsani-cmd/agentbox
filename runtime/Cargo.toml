@@ -7,7 +7,7 @@ description = "Container runtime built from Linux primitives"
 
 
 [dependencies]
-nix = { version = "0.32.0", features = ["sched", "hostname", "mount", "process","fs","user"] }
+nix = { version = "0.32.0", features = ["sched", "hostname", "mount", "process","fs","user", "signal"] }
 caps = "0.5.6"
 seccompiler = "0.5.0"
 libc = "0.2.191"

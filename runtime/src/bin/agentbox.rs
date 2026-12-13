@@ -9,11 +9,15 @@
 //   4. With no command, it prints usage and exits with code 2.
 
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::sched::setns;
 use nix::sched::{CloneFlags, unshare};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::wait;
+use nix::unistd::Pid;
 use nix::unistd::{chdir, getgid, getuid, pivot_root, sethostname};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -27,6 +31,15 @@ fn main() {
     if list[1] == "child" {
         child(&list[2..]);
     }
+
+    // long-lived boxes: create / exec / destroy
+    if list[1] == "exec" && list.len() >= 4 {
+        exec_in(&list[2], &list[3..]);
+    }
+    if list[1] == "destroy" && list.len() == 3 {
+        destroy(&list[2]);
+    }
+    let create = list[1] == "create";
 
     setup_cgroup();
     //read whoami before enntering the box
@@ -48,19 +61,35 @@ fn main() {
     std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).expect("uid_map failed");
     std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).expect("gid_map failed");
 
-    // time limit: AGENTBOX_TIMEOUT seconds, default 10
+    // spawn = start and DON'T wait (status() waited forever)
+    let mut c = Command::new("/proc/self/exe");
+    c.arg("child");
+    if create {
+        // no command: the child becomes the box's init and stays up.
+        // Cut it off from this terminal, or $(agentbox create) would wait forever.
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        c.args(&list[1..]);
+    }
+    let child = c.spawn().expect("Failed to execute command");
+
+    if create {
+        // the box's id = its init's PID on the host
+        println!("{}", child.id());
+        std::process::exit(0);
+    }
+    wait_with_timeout(child);
+}
+
+// Wait for the child, but kill it after AGENTBOX_TIMEOUT seconds (default 10).
+fn wait_with_timeout(mut child: std::process::Child) -> ! {
     let secs: u64 = std::env::var("AGENTBOX_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
     let deadline = Instant::now() + Duration::from_secs(secs);
-
-    // spawn = start and DON'T wait (status() waited forever)
-    let mut child = Command::new("/proc/self/exe")
-        .arg("child")
-        .args(&list[1..])
-        .spawn()
-        .expect("Failed to execute command");
 
     let status = loop {
         // done? try_wait checks without blocking
@@ -151,6 +180,11 @@ fn child(cmd: &[String]) -> ! {
     //making host powerless and the making sure sysclass are not allowed
     drop_caps();
     install_seccomp();
+
+    // no command = "create": stay up as the box's init
+    if cmd.is_empty() {
+        init_loop();
+    }
     // become the command; only returns if it failed
     let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
     eprintln!("agentbox: {}: {}", cmd[0], err);
@@ -253,4 +287,66 @@ fn install_seccomp() {
     .expect("build filter failed");
     let program: BpfProgram = filter.try_into().expect("compile filter failed");
     apply_filter(&program).expect("apply filter failed");
+}
+
+// The box's PID 1 when there's no command. Keeps the box alive, and
+// collects dead processes (zombies) left behind by exec'd commands.
+fn init_loop() -> ! {
+    loop {
+        if wait().is_err() {
+            // no children right now: nap, then check again
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+// Run a command inside a box that already exists. id = the box's init PID.
+fn exec_in(id: &str, cmd: &[String]) -> ! {
+    // 1. join the box's cgroup, so its limits count us too
+    let line = std::fs::read_to_string(format!("/proc/{id}/cgroup")).unwrap_or_else(|_| {
+        eprintln!("agentbox: no box {id}");
+        std::process::exit(2);
+    });
+    let path = line.trim().trim_start_matches("0::");
+    std::fs::write(
+        format!("/sys/fs/cgroup{path}/cgroup.procs"),
+        std::process::id().to_string(),
+    )
+    .expect("join box cgroup");
+
+    // 2. open all the box's namespaces FIRST: once we join its mounts,
+    //    the host's /proc/<id> is out of sight
+    let files: Vec<std::fs::File> = ["user", "mnt", "uts", "net", "pid"]
+        .iter()
+        .map(|ns| std::fs::File::open(format!("/proc/{id}/ns/{ns}")).expect("open ns"))
+        .collect();
+
+    // 3. join them; user first, so we're root inside and may join the rest
+    for f in &files {
+        setns(f, CloneFlags::empty()).expect("setns failed");
+    }
+
+    // 4. the same lock-down the box's own processes got
+    drop_caps();
+    install_seccomp();
+
+    // 5. start the command; the fork lands it inside the box's process list
+    let child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .spawn()
+        .unwrap_or_else(|e| {
+            eprintln!("agentbox: {}: {}", cmd[0], e);
+            std::process::exit(127);
+        });
+    wait_with_timeout(child);
+}
+
+// Kill the box's init; the kernel kills everything else in the box.
+fn destroy(id: &str) -> ! {
+    let pid: i32 = id.parse().expect("box id must be a number");
+    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap_or_else(|e| {
+        eprintln!("agentbox: no box {id}: {e}");
+        std::process::exit(2);
+    });
+    std::process::exit(0);
 }
