@@ -96,7 +96,9 @@ fn child(cmd: &[String]) -> ! {
     )
     .expect("making / private failed");
 
-    let root = "/var/lib/agentbox/rootfs";
+    let root = std::env::var("AGENTBOX_ROOTFS")
+        .unwrap_or_else(|_| "/var/lib/agentbox/rootfs-python".to_string());
+    let root = root.as_str();
 
     // 1. pivot_root needs the new / to be a mount
     mount(
