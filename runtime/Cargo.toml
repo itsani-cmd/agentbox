@@ -6,4 +6,4 @@ license.workspace = true
 description = "Container runtime built from Linux primitives"
 
 [dependencies]
-nix = { version = "0.32.0", features = ["sched", "hostname", "mount", "process"] }
+nix = { version = "0.32.0", features = ["sched", "hostname", "mount", "process","fs"] }

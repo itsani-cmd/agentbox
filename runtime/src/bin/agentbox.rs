@@ -8,9 +8,9 @@
 //   3. It exits with the child's exit code.
 //   4. With no command, it prints usage and exits with code 2.
 
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
-use nix::unistd::sethostname;
+use nix::unistd::{chdir, pivot_root, sethostname};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -53,6 +53,30 @@ fn child(cmd: &[String]) -> ! {
         None::<&str>,
     )
     .expect("making / private failed");
+
+    let root = "/var/lib/agentbox/rootfs";
+
+    // 1. pivot_root needs the new / to be a mount
+    mount(
+        Some(root),
+        root,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .expect("bind mount failed");
+
+    // 2. stand inside it
+    chdir(root).expect("chdir failed");
+
+    // 3. new / on top, old / stacked under it
+    pivot_root(".", ".").expect("pivot_root failed");
+
+    // 4. pull off the old /: host files gone
+    umount2("/", MntFlags::MNT_DETACH).expect("umount old / failed");
+
+    // 5. stand at the new top
+    chdir("/").expect("chdir / failed");
 
     // fresh /proc: ps sees only the box = make the process also private to the boc
     mount(
