@@ -146,6 +146,9 @@ fn child(cmd: &[String]) -> ! {
     // 5. stand at the new top
     chdir("/").expect("chdir / failed");
 
+    //making host powerless and the making sure sysclass are not allowed
+    drop_caps();
+    install_seccomp();
     // become the command; only returns if it failed
     let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
     eprintln!("agentbox: {}: {}", cmd[0], err);
@@ -179,4 +182,73 @@ fn setup_cgroup() {
     std::fs::write(format!("{boxdir}/memory.swap.max"), "0").expect("memory.swap.max");
     std::fs::write(format!("{boxdir}/pids.max"), "64").expect("pids.max");
     std::fs::write(format!("{boxdir}/cpu.max"), "50000 100000").expect("cpu.max");
+}
+
+// Drop root's powers. After exec, root gets only what's left in the bounding set.
+fn drop_caps() {
+    use caps::{CapSet, Capability};
+
+    // a few harmless powers normal programs expect from root
+    let keep = [
+        Capability::CAP_CHOWN,
+        Capability::CAP_DAC_OVERRIDE,
+        Capability::CAP_FOWNER,
+        Capability::CAP_FSETID,
+        Capability::CAP_KILL,
+        Capability::CAP_SETGID,
+        Capability::CAP_SETUID,
+        Capability::CAP_NET_BIND_SERVICE,
+    ];
+
+    for cap in caps::runtime::thread_all_supported() {
+        if !keep.contains(&cap) {
+            caps::drop(None, CapSet::Bounding, cap).expect("drop cap failed");
+        }
+    }
+    caps::clear(None, CapSet::Ambient).expect("clear ambient failed");
+    caps::clear(None, CapSet::Inheritable).expect("clear inheritable failed");
+}
+
+// Block kernel calls a box never needs. Blocked calls fail with EPERM.
+fn install_seccomp() {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, apply_filter};
+    use std::collections::BTreeMap;
+
+    let blocked = [
+        libc::SYS_mount,             // mount file systems
+        libc::SYS_umount2,           // unmount them
+        libc::SYS_pivot_root,        // swap /
+        libc::SYS_unshare,           // make new namespaces
+        libc::SYS_setns,             // join other namespaces
+        libc::SYS_reboot,            // reboot
+        libc::SYS_kexec_load,        // load a new kernel
+        libc::SYS_init_module,       // load kernel code
+        libc::SYS_finit_module,      //   "
+        libc::SYS_delete_module,     // unload kernel code
+        libc::SYS_keyctl,            // kernel keyring
+        libc::SYS_add_key,           //   "
+        libc::SYS_request_key,       //   "
+        libc::SYS_bpf,               // run code in the kernel
+        libc::SYS_ptrace,            // control other processes
+        libc::SYS_perf_event_open,   // perf counters, many past bugs
+        libc::SYS_swapon,            // swap
+        libc::SYS_swapoff,           //   "
+        libc::SYS_open_by_handle_at, // the "shocker" escape
+        libc::SYS_userfaultfd,       // used in many kernel exploits
+        libc::SYS_io_uring_setup,    // many past kernel bugs
+    ];
+
+    let rules = blocked
+        .iter()
+        .map(|&n| (n, vec![]))
+        .collect::<BTreeMap<_, _>>();
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,                     // not on the list: allow
+        SeccompAction::Errno(libc::EPERM as u32), // on the list: EPERM
+        std::env::consts::ARCH.try_into().expect("unknown arch"),
+    )
+    .expect("build filter failed");
+    let program: BpfProgram = filter.try_into().expect("compile filter failed");
+    apply_filter(&program).expect("apply filter failed");
 }
