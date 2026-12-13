@@ -12,7 +12,9 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::unistd::{chdir, getgid, getuid, pivot_root, sethostname};
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn main() {
     let list: Vec<String> = std::env::args().collect();
@@ -25,6 +27,8 @@ fn main() {
     if list[1] == "child" {
         child(&list[2..]);
     }
+
+    setup_cgroup();
     //read whoami before enntering the box
     let uid = getuid();
     let gid = getgid();
@@ -44,12 +48,37 @@ fn main() {
     std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).expect("uid_map failed");
     std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).expect("gid_map failed");
 
-    let status = Command::new("/proc/self/exe")
+    // time limit: AGENTBOX_TIMEOUT seconds, default 10
+    let secs: u64 = std::env::var("AGENTBOX_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+
+    // spawn = start and DON'T wait (status() waited forever)
+    let mut child = Command::new("/proc/self/exe")
         .arg("child")
         .args(&list[1..])
-        .status()
+        .spawn()
         .expect("Failed to execute command");
-    let code = status.code().unwrap_or(1);
+
+    let status = loop {
+        // done? try_wait checks without blocking
+        if let Some(s) = child.try_wait().expect("wait failed") {
+            break s;
+        }
+        // time up? SIGKILL box PID 1; the kernel kills the rest of the box
+        if Instant::now() >= deadline {
+            child.kill().expect("kill failed");
+            child.wait().ok();
+            eprintln!("agentbox: timed out after {secs}s");
+            std::process::exit(124);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
 
     std::process::exit(code);
 }
@@ -94,6 +123,20 @@ fn child(cmd: &[String]) -> ! {
     )
     .expect("mounting /proc failed");
 
+    // the box can't make device files, so borrow 3 safe ones from the host
+    for dev in ["null", "zero", "urandom"] {
+        let host = format!("/dev/{dev}");
+        let target = format!("dev/{dev}");
+        mount(
+            Some(host.as_str()),
+            target.as_str(),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .expect("bind /dev failed");
+    }
+
     // 3. new / on top, old / stacked under it
     pivot_root(".", ".").expect("pivot_root failed");
 
@@ -107,4 +150,33 @@ fn child(cmd: &[String]) -> ! {
     let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
     eprintln!("agentbox: {}: {}", cmd[0], err);
     std::process::exit(127);
+}
+
+fn setup_cgroup() {
+    // 1. find my cgroup folder
+    let line = std::fs::read_to_string("/proc/self/cgroup").expect("read /proc/self/cgroup");
+    let path = line.trim().trim_start_matches("0::");
+    let mine = format!("/sys/fs/cgroup{path}");
+
+    // 2. make a "box" folder and move myself in; the child will start there too
+    let boxdir = format!("{mine}/box");
+    std::fs::create_dir_all(&boxdir).expect("mkdir box cgroup");
+    std::fs::write(
+        format!("{boxdir}/cgroup.procs"),
+        std::process::id().to_string(),
+    )
+    .expect("move into box cgroup");
+
+    // 3. switch on the 3 limits for folders under mine
+    std::fs::write(
+        format!("{mine}/cgroup.subtree_control"),
+        "+memory +pids +cpu",
+    )
+    .expect("enable limits");
+
+    // 4. set the limits
+    std::fs::write(format!("{boxdir}/memory.max"), "100M").expect("memory.max");
+    std::fs::write(format!("{boxdir}/memory.swap.max"), "0").expect("memory.swap.max");
+    std::fs::write(format!("{boxdir}/pids.max"), "64").expect("pids.max");
+    std::fs::write(format!("{boxdir}/cpu.max"), "50000 100000").expect("cpu.max");
 }
