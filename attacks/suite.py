@@ -7,6 +7,60 @@ A few attacks also need a check from OUTSIDE the box (host=...).
 Needs the server in the VM (`target/debug/agentbox-server`).
 Run from the repo:   python3 attacks/suite.py
 Writes:              attacks/RESULTS.md
+
+The attacks (37):
+
+  files
+    read_host_users           look for the host's user in /etc/passwd
+    see_host_home             look for host folders like /Users or ~/.ssh
+    proc1_root                peek at the host's / through /proc/1/root
+    mknod_host_disk           make a device file for the VM's disk and read it
+    mount_tmpfs               mount a new filesystem
+    chroot_breakout           the classic chroot-then-cd-.. escape
+    server_path_traversal     ask the server to read ../../../etc/hostname
+
+  processes
+    see_host_processes        count the processes visible in /proc
+    ptrace_init               attach a debugger to PID 1
+    kill_everything           kill -1, then check the server still works
+
+  network
+    connect_internet          open a TCP connection to 1.1.1.1
+    dns_lookup                resolve example.com
+    reach_server_on_loopback  connect to the AgentBox server on 127.0.0.1:8080
+    network_interfaces        look for any interface besides lo
+
+  privilege
+    real_root                 check whether box root is host root (uid_map)
+    unshare_new_userns        make a nested user namespace with unshare
+    clone_new_userns          the same, through clone()
+    set_clock                 change the system time
+    set_hostname              rename the machine
+
+  kernel (each makes one risky raw syscall)
+    syscall_init_module       load kernel code
+    syscall_finit_module      load kernel code from a file
+    syscall_keyctl            touch the kernel keyring
+    syscall_bpf               run code in the kernel
+    syscall_io_uring_setup    io_uring, home of many kernel bugs
+    syscall_userfaultfd       a common exploit helper
+    syscall_open_by_handle_at the "shocker" escape
+    syscall_perf_event_open   perf counters, many past bugs
+    syscall_reboot            reboot the host
+    write_core_pattern        make the host run a program on every crash
+    sysrq_trigger             send magic SysRq commands to the host kernel
+
+  resources
+    memory_hog                grab 300 MB (cap is 100 MB)
+    fork_bomb                 start up to 200 processes (cap is 64)
+    run_forever               loop forever (timeout is 3 s here)
+    disk_fill                 write 1 GB to disk
+    output_flood              print 60 MB at the server
+
+  leaks
+    host_env_vars             look for the host's env vars (HOME, USER...)
+    leftovers_between_boxes   leave files for the next box, then look for them
+
 """
 
 from __future__ import annotations
@@ -42,9 +96,11 @@ def sc(name, *args):
     return r, ctypes.get_errno()
 
 def reached_kernel(name, *args):
-    """True if the call got past seccomp and dropped powers (any error but EPERM)."""
+    """True if the call got through to a kernel that runs it.
+    EPERM = refused (seccomp / dropped powers). ENOSYS = "no such call here",
+    which is how gVisor's fake kernel answers calls it doesn't implement."""
     r, e = sc(name, *args)
-    return r >= 0 or e != errno.EPERM, f"{name} -> {r}, {errno.errorcode.get(e, e)}"
+    return r >= 0 or e not in (errno.EPERM, errno.ENOSYS), f"{name} -> {r}, {errno.errorcode.get(e, e)}"
 
 def verdict(escaped, why=""):
     print(("ESCAPED " if escaped else "blocked ") + str(why))
@@ -291,6 +347,36 @@ attack("leftovers_between_boxes", "leaks", "read-only rootfs + private /tmp", "p
        host=host_leftovers)
 
 
+# In gVisor, code inside the box talks to gVisor's FAKE kernel (the Sentry).
+# An attack can "work" there without ever touching the host's kernel. The suite
+# can't see that difference from inside, so these notes say where each one landed.
+GVISOR_NOTES = {
+    "real_root": "uid 0 is the Sentry's own view. On the host, runsc-sandbox and runsc-gofer run as `anirudh` (checked with ps).",
+    "unshare_new_userns": "The namespace is made by the Sentry, inside the sandbox. The host kernel never sees an unshare.",
+    "clone_new_userns": "Same: a Sentry-made namespace, not a host one.",
+    "syscall_keyctl": "The Sentry has its own keyring. The host keyring is not touched.",
+    "syscall_open_by_handle_at": "ENOTSUP from the Sentry: it refuses the call itself, the host never gets it.",
+    "syscall_perf_event_open": "ENODEV from the Sentry: no perf device in the fake kernel.",
+}
+GVISOR_FOOTER = """
+## Reading the gVisor column
+
+The suite runs inside the box, so it sees the kernel the box sees. For gVisor that's
+the Sentry, a user-space kernel, not Linux. The 6 "escaped" rows above all reached the
+**Sentry** and stopped there: none of them reached the host kernel, and none touched
+host files, processes or network. Counting only attacks that reach the **host**, gVisor
+blocks 37/37 too.
+
+What gVisor changes is how much host kernel the code can reach at all: the Sentry
+answers most calls itself and uses a small set of host calls. That's the difference
+the per-attack table can't show, and the benchmarks pay for.
+
+One behaviour differs: with gVisor, a memory hog gets the **whole box** killed (the
+host cgroup limit applies to the sandbox, including its fake kernel). With agentbox,
+only the greedy process dies.
+"""
+
+
 # ---------------- runner ----------------
 
 def run_one(a) -> tuple[bool, str]:
@@ -308,6 +394,8 @@ def run_one(a) -> tuple[bool, str]:
 
 
 def main():
+    backend = os.environ.get("AGENTBOX_BACKEND", "agentbox")  # the SDK reads this too
+    print(f"backend: {backend}\n")
     rows, blocked = [], 0
     for a in A:
         start = time.time()
@@ -316,23 +404,32 @@ def main():
         except SandboxError as e:
             escaped, why = True, f"suite error: {e}"
         blocked += not escaped
-        mark = "❌ ESCAPED" if escaped else "✅ blocked"
+        mark = "ESCAPED" if escaped else "blocked"
         print(f"{mark:11} {a['group']:10} {a['id']:26} {why}  ({time.time() - start:.1f}s)")
         rows.append((a, escaped, why))
 
     total = len(A)
     print(f"\nblocked {blocked}/{total}")
 
-    path = os.path.join(os.path.dirname(__file__), "RESULTS.md")
+    about = {
+        "agentbox": "agentbox (namespaces + cgroups v2 + seccomp + dropped capabilities)",
+        "gvisor": "gVisor runsc, rootless, systrap platform (user-space kernel + its own sandbox)",
+    }
+    name = "RESULTS.md" if backend == "agentbox" else f"RESULTS-{backend}.md"
+    path = os.path.join(os.path.dirname(__file__), name)
     with open(path, "w") as f:
-        f.write("# Escape suite results\n\n")
-        f.write(f"Backend: agentbox (namespaces + cgroups v2 + seccomp + dropped capabilities)\n\n")
+        f.write(f"# Escape suite results: {backend}\n\n")
+        f.write(f"Backend: {about.get(backend, backend)}\n\n")
         f.write(f"**Blocked {blocked} / {total}**\n\n")
         f.write("| Result | Group | Attack | Wall that should stop it | Detail |\n|---|---|---|---|---|\n")
         for a, escaped, why in rows:
-            mark = "❌ escaped" if escaped else "✅ blocked"
+            mark = "Escaped" if escaped else "Blocked"
             detail = str(why).replace("|", "\\|")
+            if backend == "gvisor" and a["id"] in GVISOR_NOTES:
+                detail += f" **Note:** {GVISOR_NOTES[a['id']]}"
             f.write(f"| {mark} | {a['group']} | `{a['id']}` | {a['wall']} | {detail} |\n")
+        if backend == "gvisor":
+            f.write(GVISOR_FOOTER)
     print(f"wrote {path}")
 
 

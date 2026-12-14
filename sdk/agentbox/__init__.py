@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,11 +51,19 @@ class Result:
 
 
 class Sandbox:
-    def __init__(self, url: str = DEFAULT_URL, timeout: int = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        url: str = DEFAULT_URL,
+        timeout: int = DEFAULT_TIMEOUT,
+        backend: str | None = None,
+    ):
+        """backend: "agentbox" (fast, the default) or "gvisor" (stronger wall).
+        If not given, the AGENTBOX_BACKEND env var picks, else "agentbox"."""
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.backend = backend or os.environ.get("AGENTBOX_BACKEND", "agentbox")
         self.id: str | None = None
-        self.id = self._call("POST", "/boxes")["id"]
+        self.id = self._call("POST", "/boxes", {"backend": self.backend})["id"]
         # backup cleanup: if the program exits without close(), still destroy
         atexit.register(self.close)
 
