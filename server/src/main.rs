@@ -125,6 +125,28 @@ struct ExecResp {
     stdout: String,
     stderr: String,
     exit_code: i32,
+    // true if output went past MAX_OUTPUT and the rest was thrown away
+    truncated: bool,
+}
+
+// FIX output_flood: keep at most 1 MB of each stream per exec.
+const MAX_OUTPUT: usize = 1 << 20;
+
+// Read a stream to the end, but keep only the first MAX_OUTPUT bytes.
+// We keep READING past the cap (and throw it away), so the box isn't stuck
+// waiting on a full pipe until its timeout.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> (Vec<u8>, bool) {
+    use tokio::io::AsyncReadExt;
+    let (mut kept, mut chunk, mut truncated) = (Vec::new(), vec![0u8; 64 * 1024], false);
+    loop {
+        let n = r.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            return (kept, truncated);
+        }
+        let room = MAX_OUTPUT - kept.len();
+        kept.extend_from_slice(&chunk[..n.min(room)]);
+        truncated |= n > room;
+    }
 }
 
 async fn exec_box(
@@ -139,18 +161,28 @@ async fn exec_box(
 
     // safe default 10 s, never more than 60 s
     let timeout = req.timeout.unwrap_or(10).min(60);
-    let out = agentbox(&state)
+    // spawn + read_capped instead of .output(): .output() keeps ALL output
+    let mut child = agentbox(&state)
         .env("AGENTBOX_TIMEOUT", timeout.to_string())
         .args(["exec", &pid.to_string()])
         .args(&req.cmd)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // read both at once, or a full stderr pipe could stall stdout
+    let ((out, cut1), (err, cut2)) = tokio::join!(read_capped(stdout), read_capped(stderr));
+    let status = child
+        .wait()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(ExecResp {
-        stdout: String::from_utf8_lossy(&out.stdout).into(),
-        stderr: String::from_utf8_lossy(&out.stderr).into(),
-        exit_code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out).into(),
+        stderr: String::from_utf8_lossy(&err).into(),
+        exit_code: status.code().unwrap_or(-1),
+        truncated: cut1 || cut2,
     }))
 }
 

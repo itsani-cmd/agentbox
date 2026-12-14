@@ -64,6 +64,12 @@ fn main() {
     // spawn = start and DON'T wait (status() waited forever)
     let mut c = Command::new("/proc/self/exe");
     c.arg("child");
+    // FIX host_env_vars: the box starts with a clean env, not ours.
+    // Only pass on the rootfs choice, which child() needs.
+    c.env_clear().envs(box_env());
+    if let Ok(rootfs) = std::env::var("AGENTBOX_ROOTFS") {
+        c.env("AGENTBOX_ROOTFS", rootfs);
+    }
     if create {
         // no command: the child becomes the box's init and stays up.
         // Cut it off from this terminal, or $(agentbox create) would wait forever.
@@ -112,6 +118,18 @@ fn wait_with_timeout(mut child: std::process::Child) -> ! {
     std::process::exit(code);
 }
 
+// The only env vars a box gets. Nothing from the host (HOME, USER, keys...).
+fn box_env() -> [(&'static str, &'static str); 3] {
+    [
+        (
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+        ("HOME", "/root"),
+        ("LANG", "C.UTF-8"),
+    ]
+}
+
 fn child(cmd: &[String]) -> ! {
     sethostname("agentbox").expect("sethostnam fail");
 
@@ -138,6 +156,17 @@ fn child(cmd: &[String]) -> ! {
         None::<&str>,
     )
     .expect("bind mount failed");
+
+    // FIX leftovers_between_boxes + disk_fill: the shared rootfs is READ-ONLY,
+    // so no box can leave files for the next one or fill the VM's disk.
+    mount(
+        None::<&str>,
+        root,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+        None::<&str>,
+    )
+    .expect("making rootfs read-only failed");
 
     // 2. stand inside it
     chdir(root).expect("chdir failed");
@@ -167,6 +196,17 @@ fn child(cmd: &[String]) -> ! {
         )
         .expect("bind /dev failed");
     }
+
+    // FIX: each box gets its OWN /tmp, a 64 MB RAM disk (tmpfs).
+    // Private per box, gone when the box ends, and counted in its memory cap.
+    mount(
+        Some("tmpfs"),
+        "tmp",
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("size=64m,mode=1777"),
+    )
+    .expect("mounting /tmp failed");
 
     // 3. new / on top, old / stacked under it
     pivot_root(".", ".").expect("pivot_root failed");
@@ -247,7 +287,10 @@ fn drop_caps() {
 
 // Block kernel calls a box never needs. Blocked calls fail with EPERM.
 fn install_seccomp() {
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, apply_filter};
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule, apply_filter,
+    };
     use std::collections::BTreeMap;
 
     let blocked = [
@@ -274,19 +317,59 @@ fn install_seccomp() {
         libc::SYS_io_uring_setup,    // many past kernel bugs
     ];
 
-    let rules = blocked
+    let mut rules = blocked
         .iter()
         .map(|&n| (n, vec![]))
         .collect::<BTreeMap<_, _>>();
+
+    // FIX clone_new_userns: clone() is also how normal processes start, so we
+    // can't block it. Block it only when its flags ask for a new namespace.
+    // Each rule = "flags & FLAG == FLAG"; rules in the list are OR'd.
+    let ns_flags = [
+        libc::CLONE_NEWNS,
+        libc::CLONE_NEWCGROUP,
+        libc::CLONE_NEWUTS,
+        libc::CLONE_NEWIPC,
+        libc::CLONE_NEWUSER,
+        libc::CLONE_NEWPID,
+        libc::CLONE_NEWNET,
+    ];
+    let clone_rules = ns_flags
+        .iter()
+        .map(|&f| {
+            let f = f as u64;
+            SeccompRule::new(vec![
+                SeccompCondition::new(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(f), f)
+                    .expect("clone condition"),
+            ])
+            .expect("clone rule")
+        })
+        .collect();
+    rules.insert(libc::SYS_clone, clone_rules);
+
+    let arch = std::env::consts::ARCH.try_into().expect("unknown arch");
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,                     // not on the list: allow
         SeccompAction::Errno(libc::EPERM as u32), // on the list: EPERM
-        std::env::consts::ARCH.try_into().expect("unknown arch"),
+        arch,
     )
     .expect("build filter failed");
     let program: BpfProgram = filter.try_into().expect("compile filter failed");
     apply_filter(&program).expect("apply filter failed");
+
+    // clone3() passes its flags in memory, where seccomp can't look. So answer
+    // "not supported" (ENOSYS): libc then falls back to plain clone(), which
+    // the rule above checks. (EPERM here would break normal process starts.)
+    let clone3 = SeccompFilter::new(
+        BTreeMap::from([(libc::SYS_clone3, vec![])]),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        arch,
+    )
+    .expect("build clone3 filter failed");
+    let program: BpfProgram = clone3.try_into().expect("compile clone3 filter failed");
+    apply_filter(&program).expect("apply clone3 filter failed");
 }
 
 // The box's PID 1 when there's no command. Keeps the box alive, and
@@ -333,6 +416,8 @@ fn exec_in(id: &str, cmd: &[String]) -> ! {
     // 5. start the command; the fork lands it inside the box's process list
     let child = Command::new(&cmd[0])
         .args(&cmd[1..])
+        .env_clear() // FIX host_env_vars: exec'd commands get a clean env too
+        .envs(box_env())
         .spawn()
         .unwrap_or_else(|e| {
             eprintln!("agentbox: {}: {}", cmd[0], e);
