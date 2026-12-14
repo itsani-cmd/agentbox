@@ -7,3 +7,7 @@ description = "HTTP API, warm pool and metrics for AgentBox"
 
 [dependencies]
 agentbox-runtime = { path = "../runtime" }
+axum = "0.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+uuid = { version = "1.29.3", features = ["v4"] }
